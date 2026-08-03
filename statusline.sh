@@ -227,33 +227,55 @@ format_countdown() {
 }
 
 # ─── Parse stdin JSON ────────────────────────────────────────────────────────
-model_name=$(echo "$input" | jq -r '.model.display_name // "Claude"')
-cwd=$(echo "$input" | jq -r '.cwd // empty')
+# Every field in one jq call. One value per line rather than @tsv, because tab is an IFS
+# *whitespace* character: `read` collapses runs of them, so a single empty field would shift
+# every field after it up by one slot.
+{
+    IFS= read -r model_name
+    IFS= read -r cwd
+    IFS= read -r size
+    IFS= read -r input_tokens
+    IFS= read -r cache_create
+    IFS= read -r cache_read
+    IFS= read -r pct_used_stdin
+    IFS= read -r session_cost
+    IFS= read -r wt_name
+} <<EOF
+$(printf '%s' "$input" | jq -r '
+    (.model.display_name // "Claude"),
+    (.cwd // ""),
+    (.context_window.context_window_size // 200000),
+    (.context_window.current_usage.input_tokens // 0),
+    (.context_window.current_usage.cache_creation_input_tokens // 0),
+    (.context_window.current_usage.cache_read_input_tokens // 0),
+    (.context_window.used_percentage // ""),
+    (.cost.total_cost_usd // 0),
+    (.worktree.name // "")
+')
+EOF
 
-size=$(echo "$input" | jq -r '.context_window.context_window_size // 200000')
+# jq emits nothing at all when stdin is not valid JSON, leaving every field empty. Default
+# the numerics so the arithmetic below cannot fail.
+: "${model_name:=Claude}"
+: "${size:=200000}"
+: "${input_tokens:=0}"
+: "${cache_create:=0}"
+: "${cache_read:=0}"
+: "${session_cost:=0}"
+
 [ "$size" -eq 0 ] 2>/dev/null && size=200000
 
-input_tokens=$(echo "$input" | jq -r '.context_window.current_usage.input_tokens // 0')
-cache_create=$(echo "$input" | jq -r '.context_window.current_usage.cache_creation_input_tokens // 0')
-cache_read=$(echo "$input"   | jq -r '.context_window.current_usage.cache_read_input_tokens // 0')
 current=$(( input_tokens + cache_create + cache_read ))
 
 used_tokens=$(format_tokens "$current")
 total_tokens=$(format_tokens "$size")
 
 # Prefer stdin pre-calculated percentage; fall back to manual integer division
-pct_used_stdin=$(echo "$input" | jq -r '.context_window.used_percentage // empty')
 if [ -n "$pct_used_stdin" ] && [ "$pct_used_stdin" != "null" ]; then
     pct_used=$(printf "%.0f" "$pct_used_stdin" 2>/dev/null || echo 0)
 else
     pct_used=$(( size > 0 ? current * 100 / size : 0 ))
 fi
-
-# Session cost from stdin (no API call needed)
-session_cost=$(echo "$input" | jq -r '.cost.total_cost_usd // 0')
-
-# Worktree info from stdin (more accurate than git-dir path heuristic)
-wt_name=$(echo "$input" | jq -r '.worktree.name // empty')
 
 # ─── Fetch / cache usage API ─────────────────────────────────────────────────
 cache_file="${STATUSLINE_CACHE_DIR}/statusline-usage-cache.json"
@@ -384,10 +406,32 @@ fi
 # Usage limits from API
 if [ -n "$usage_data" ]; then
 
-    five_pct=$(echo "$usage_data" | jq -r '.five_hour.utilization // 0' | awk '{printf "%.0f", $1}')
-    five_reset_iso=$(echo "$usage_data" | jq -r '.five_hour.resets_at // empty')
-    seven_pct=$(echo "$usage_data" | jq -r '.seven_day.utilization // 0' | awk '{printf "%.0f", $1}')
-    seven_reset_iso=$(echo "$usage_data" | jq -r '.seven_day.resets_at // empty')
+    # Same treatment as the stdin parse: one jq call for every field. Rounding moves into
+    # jq, and the money formatting below uses printf, a shell builtin, so the four awk
+    # invocations disappear too.
+    {
+        IFS= read -r five_pct
+        IFS= read -r five_reset_iso
+        IFS= read -r seven_pct
+        IFS= read -r seven_reset_iso
+        IFS= read -r extra_enabled
+        IFS= read -r extra_pct
+        IFS= read -r extra_used_raw
+        IFS= read -r extra_limit_raw
+        IFS= read -r extra_left_raw
+    } <<EOF
+$(printf '%s' "$usage_data" | jq -r '
+    ((.five_hour.utilization // 0) | round),
+    (.five_hour.resets_at // ""),
+    ((.seven_day.utilization // 0) | round),
+    (.seven_day.resets_at // ""),
+    (.extra_usage.is_enabled // false),
+    ((.extra_usage.utilization // 0) | round),
+    ((.extra_usage.used_credits // 0) / 100),
+    ((.extra_usage.monthly_limit // 0) / 100),
+    (((.extra_usage.monthly_limit // 0) - (.extra_usage.used_credits // 0)) / 100)
+')
+EOF
 
     # ⚡ fires on whichever limit is currently causing overflow (real-time signal)
     five_on_extra=false
@@ -431,15 +475,13 @@ if [ -n "$usage_data" ]; then
 
     # Extra usage — monthly billing summary (shown when extra is enabled)
     if [ "${STATUSLINE_SHOW_EXTRA}" = "true" ]; then
-        extra_enabled=$(echo "$usage_data" | jq -r '.extra_usage.is_enabled // false')
         if [ "$extra_enabled" = "true" ]; then
-            extra_pct=$(echo "$usage_data" | jq -r '.extra_usage.utilization // 0' | awk '{printf "%.0f", $1}')
-            extra_used=$(echo "$usage_data" | jq -r '.extra_usage.used_credits // 0' | awk '{printf "%.2f", $1/100}')
-            extra_limit=$(echo "$usage_data" | jq -r '.extra_usage.monthly_limit // 0' | awk '{printf "%.2f", $1/100}')
+            extra_used=$(printf "%.2f" "$extra_used_raw" 2>/dev/null) || extra_used="0.00"
+            extra_limit=$(printf "%.2f" "$extra_limit_raw" 2>/dev/null) || extra_limit="0.00"
             extra_clr=$(extra_color "$extra_pct")
 
             sym="${STATUSLINE_CURRENCY_SYMBOL}"
-            extra_cap_left=$(echo "$usage_data" | jq -r '((.extra_usage.monthly_limit // 0) - (.extra_usage.used_credits // 0)) / 100' | awk '{printf "%.2f", $1}')
+            extra_cap_left=$(printf "%.2f" "$extra_left_raw" 2>/dev/null) || extra_cap_left="0.00"
 
             extra_label="extra"
             { $five_on_extra || $seven_on_extra; } && extra_label="extra ⚡"
