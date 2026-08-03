@@ -22,7 +22,7 @@ STATUSLINE_SHOW_CONTEXT="${STATUSLINE_SHOW_CONTEXT:-true}"
 STATUSLINE_SHOW_SESSION="${STATUSLINE_SHOW_SESSION:-true}"
 STATUSLINE_SHOW_WEEKLY="${STATUSLINE_SHOW_WEEKLY:-true}"
 STATUSLINE_SHOW_EXTRA="${STATUSLINE_SHOW_EXTRA:-true}"
-STATUSLINE_SHOW_SESSION_COST="${STATUSLINE_SHOW_SESSION_COST:-true}"
+STATUSLINE_SHOW_SESSION_COST="${STATUSLINE_SHOW_SESSION_COST:-false}"
 STATUSLINE_SPLIT_LINES="${STATUSLINE_SPLIT_LINES:-false}"
 STATUSLINE_CACHE_TTL="${STATUSLINE_CACHE_TTL:-60}"           # seconds between API fetches
 STATUSLINE_CACHE_DIR="${STATUSLINE_CACHE_DIR:-/tmp/claude}"  # cache directory
@@ -227,9 +227,16 @@ format_countdown() {
 }
 
 # ─── Parse stdin JSON ────────────────────────────────────────────────────────
-# Every field in one jq call. One value per line rather than @tsv, because tab is an IFS
-# *whitespace* character: `read` collapses runs of them, so a single empty field would shift
-# every field after it up by one slot.
+# One jq invocation, not nine. Claude Code kills this script when it overruns its render
+# timeout, and on Windows the native jq.exe children are not reaped with the shell - they
+# survive blocked on a stdin pipe that never sees EOF, holding jq.exe open indefinitely.
+# (Two such orphans, 11 days old, once blocked `winget upgrade jqlang.jq` outright.) Every
+# fork removed is one fewer process that can be stranded, and one fewer process spawn per
+# render, which on Windows is not cheap.
+# One value per line rather than @tsv: tab is an IFS *whitespace* character, so `read`
+# collapses runs of them and every field after an empty one shifts up by a slot.
+# The `tr` is not optional - jq.exe emits CRLF, and while command substitution strips a
+# trailing CR, these ones sit mid-stream where nothing removes them.
 {
     IFS= read -r model_name
     IFS= read -r cwd
@@ -251,11 +258,12 @@ $(printf '%s' "$input" | jq -r '
     (.context_window.used_percentage // ""),
     (.cost.total_cost_usd // 0),
     (.worktree.name // "")
-')
+' | tr -d '\r')
 EOF
 
 # jq emits nothing at all when stdin is not valid JSON, leaving every field empty. Default
-# the numerics so the arithmetic below cannot fail.
+# the numerics so the arithmetic below cannot fail (`printf "%.2f" ""` both prints 0.00 and
+# returns non-zero, so a `printf ... || echo 0.00` fallback would render "0.000.00").
 : "${model_name:=Claude}"
 : "${size:=200000}"
 : "${input_tokens:=0}"
@@ -270,7 +278,8 @@ current=$(( input_tokens + cache_create + cache_read ))
 used_tokens=$(format_tokens "$current")
 total_tokens=$(format_tokens "$size")
 
-# Prefer stdin pre-calculated percentage; fall back to manual integer division
+# Prefer stdin pre-calculated percentage; fall back to manual integer division.
+# pct_used_stdin, session_cost and wt_name all come from the single parse above.
 if [ -n "$pct_used_stdin" ] && [ "$pct_used_stdin" != "null" ]; then
     pct_used=$(printf "%.0f" "$pct_used_stdin" 2>/dev/null || echo 0)
 else
@@ -368,7 +377,8 @@ out1+="${blue}${model_name}${reset}"
 
 # Git: project[wt]@branch +adds/-dels
 if [ "${STATUSLINE_SHOW_GIT}" = "true" ] && [ -n "$cwd" ]; then
-    display_dir="${cwd##*/}"
+    # Escape backslashes for display so printf %b doesn't interpret them (e.g. \a as bell)
+    display_dir="${cwd//$'\x5c'/$'\x5c\x5c'}"
     git_branch=$(git -C "${cwd}" rev-parse --abbrev-ref HEAD 2>/dev/null)
     out1+="${sep}${cyan}${display_dir}${reset}"
     if [ -n "$git_branch" ]; then
@@ -406,9 +416,9 @@ fi
 # Usage limits from API
 if [ -n "$usage_data" ]; then
 
-    # Same treatment as the stdin parse: one jq call for every field. Rounding moves into
-    # jq, and the money formatting below uses printf, a shell builtin, so the four awk
-    # invocations disappear too.
+    # Same single-fork treatment as the stdin parse above: nine jq calls and four awk calls
+    # collapsed into one. Rounding moves into jq; the money formatting uses printf, which is
+    # a bash builtin and so costs no process at all.
     {
         IFS= read -r five_pct
         IFS= read -r five_reset_iso
@@ -430,7 +440,7 @@ $(printf '%s' "$usage_data" | jq -r '
     ((.extra_usage.used_credits // 0) / 100),
     ((.extra_usage.monthly_limit // 0) / 100),
     (((.extra_usage.monthly_limit // 0) - (.extra_usage.used_credits // 0)) / 100)
-')
+' | tr -d '\r')
 EOF
 
     # ⚡ fires on whichever limit is currently causing overflow (real-time signal)
